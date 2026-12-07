@@ -88,6 +88,16 @@ not established). **Decision:** run `--repair --refresh`, open the printed
 URLs in a browser, re-run `--repair`; any hole still present gets listed in
 CLAUDE.md "Expected NaN" as an upstream gap.
 
+**Update 2026-12-07:** a tenth hole is in tref 2026-11, M12 L0.5 and L2.5
+(fully empty fields; the rest of the start has all 28 members). The CCSR
+mirror (https://forecast.ccsr.columbia.edu/data/NMME/, CFSv2
+`pentad_samples/forecast/tas`) is missing the same two member-leads, and its
+member numbering matches IRIDL. That suggests an upstream (NCEP) gap rather
+than a Squid cache artifact. **Decision pending:** treat the shared gap as
+sufficient evidence and list it under CLAUDE.md "Expected NaN" now, or first
+run the refresh procedure above. The other nine holes have not been checked
+against CCSR.
+
 ## 7. Synchronization Log
 
 | Date | Code change | Spec updated |
