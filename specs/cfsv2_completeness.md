@@ -61,6 +61,41 @@ that rules out the cache explanation.
 | `PROBE_X, PROBE_Y` | 200, 0 | Equatorial Pacific: ocean, so valid for sst as well as tref. One point suffices because IRIDL gaps observed so far are whole fields (a member or a member-lead). Chunks are full-globe, so the probe does not reduce I/O; it keeps the result small. |
 | `REFRESH_TIMEOUT` | 1800 s | Implementation choice (the refresh returns silently only when done); no measured run time yet. |
 
+### Lagged-ensemble calendar
+
+From the appendix "CFS 9-month Retrospective Forecast Calendar" of Saha, van den
+Dool & Johansson (2011), the source cited for `N_MEMBERS` above. Runs start every
+5th day from Jan 1 00Z, at 00/06/12/18Z (73 pentads × 4 = 292 runs a year). Each
+monthly start takes the 6 most recent pentads ending on or before the 7th of the
+month (7 for November), so 6 × 4 = 24 members (November 28). The cutoff on the 7th
+leaves time for products to be ready on the 9th, ahead of CPC's release on the 15th.
+
+| Start | Pentad init dates (month/day), each at 00/06/12/18Z |
+|---|---|
+| Jan | 12/12, 12/17, 12/22, 12/27, 1/1, 1/6 |
+| Feb | 1/11, 1/16, 1/21, 1/26, 1/31, 2/5 |
+| Mar | 2/10, 2/15, 2/20, 2/25, 3/2, 3/7 |
+| Apr | 3/12, 3/17, 3/22, 3/27, 4/1, 4/6 |
+| May | 4/11, 4/16, 4/21, 4/26, 5/1, 5/6 |
+| Jun | 5/11, 5/16, 5/21, 5/26, 5/31, 6/5 |
+| Jul | 6/10, 6/15, 6/20, 6/25, 6/30, 7/5 |
+| Aug | 7/10, 7/15, 7/20, 7/25, 7/30, 8/4 |
+| Sep | 8/9, 8/14, 8/19, 8/24, 8/29, 9/3 |
+| Oct | 9/8, 9/13, 9/18, 9/23, 9/28, 10/3 |
+| Nov | 10/8, 10/13, 10/18, 10/23, 10/28, 11/2, 11/7 (28 members) |
+| Dec | 11/12, 11/17, 11/22, 11/27, 12/2, 12/7 |
+
+The document gives these dates for the hindcasts. The same calendar is taken to
+apply to real-time starts: the latest member of a start is the 7th, 18Z. Not
+established:
+- How IRIDL's `M` index maps to init date and cycle. A chronological order
+  (M1–4 = first pentad 00/06/12/18Z, …) is assumed but not verified.
+- How long the real-time runs are, and therefore which members reach lead 9.5.
+  Under the calendar, the number of December-initialized members varies by
+  start (e.g. 8 of 24 for December), yet forecast starts always show a 12/12
+  split between 9 and 10 leads. `REQUIRED_LEADS` stops at 8.5, so this check
+  does not depend on the answer.
+
 ## 6. Edge Cases & Error Handling
 
 - **Refresh is browser-only (2026-10-13).** Python and curl requests to the
@@ -103,6 +138,7 @@ against CCSR.
 | Date | Code change | Spec updated |
 |---|---|---|
 | 2026-10-13 | Initial implementation. Motivated by 39 tref starts (2022-08, 2023-01→2024-12, 2025-08→2026-09) and sst 2026-10 holding 16–20 of 24 members from stale IRIDL caches, fixed by cache-busted re-fetch; sst 2026-08 needed a browser refresh. | 2026-10-13 |
+| 2026-12-08 | None (documentation only). Added §5 "Lagged-ensemble calendar": pentad init dates for each start, from the appendix of Saha et al. (2011); M-index order and real-time run length recorded as not established. | 2026-12-08 |
 
 ## Verification snippet
 
