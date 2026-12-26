@@ -76,7 +76,7 @@ exponential backoff starting at 2 s.
 | `DEFAULT_BLOCK` | 12 | One year of starts per request. Worst-case raw size ≈ 78 MB (CanSIPS, M=20), safely under any IRIDL per-request cap. Aligns with seasonal groupbys. |
 | Zstd level | 5 | Good compression of smooth SST fields with modest CPU overhead. zarr v3: `zarr.codecs.ZstdCodec(level=5)`, encoding key `compressors=[...]`. |
 | `fill_value` | `np.float32("nan")` | Unwritten chunks must be NaN, not 0. zarr's default float32 fill_value is 0.0, which is physically plausible for anomaly fields and silently masquerades as data. Explicitly setting NaN means any un-fetched S position is correctly missing. |
-| `DEFAULT_TIMEOUT` | 600 s | OPeNDAP transfers of ~78 MB on academic networks can be slow. |
+| `DEFAULT_TIMEOUT` | 600 s per start in the block | OPeNDAP transfers of ~78 MB on academic networks can be slow. Scaled by block size because one CFSv2 start took nearly a minute (2026-12-25). Enforced since 2026-12-25 via `netCDF4.rc_set("HTTP.TIMEOUT")`; before that it had no effect. |
 | `DEFAULT_RETRIES` | 5 | IRIDL occasionally drops connections mid-transfer. |
 | `DEFAULT_BACKOFF` | 2.0 s (doubles) | Gives server time to recover without hammering. |
 | `_TREF_HIND_BUST` / `_TREF_FCST_BUST` | `"1"` / `"5"` (in `nmme_models.py`) | IRIDL uses a Squid caching proxy. Adding `/N/pop/` before `/dods` changes the cache key without changing the data, bypassing stale cache entries that return zeros. Increment both before any tref rebuild if cache corruption is suspected; use distinct values for hind and fcst so both keys are unique. |
@@ -128,6 +128,13 @@ exponential backoff starting at 2 s.
   `/N/pop/` to NCEP-CFSv2's sst URLs only; other models' sst feeds have not
   shown this symptom and were left unbusted.
 
+### Open item (2026-12-25)
+
+`build_archive.py` still sets `netCDF4.default_timeout = 60` in two places,
+which has no effect, and reads the S axis without retries. **Decision:** switch
+it to `iridl_io.open_dods`, as `update_archive.py` now does, before the next
+rebuild, or leave it.
+
 ## 7. Synchronization Log
 
 | Date | Code change | Spec updated |
@@ -137,6 +144,7 @@ exponential backoff starting at 2 s.
 | 2026-04-22 | Parameterised for multiple variables: `--var {sst,tref}` CLI flag; `VARIABLES` table and `resolve_model` in `nmme_models.py`; `var_name`/`var_attrs` keys in model dict replace hardcoded `"sst"` literals; `fetch_sst_block` renamed `fetch_data_block` | 2026-04-22 |
 | 2026-05-27 | Added `fill_value=np.float32("nan")` to zarr encoding in `init_group` — prevents unwritten chunks from silently returning 0.0 instead of NaN. Added `_qa_slab()`: logs WARNING for any start with all-zero or spatially constant finite values (IRIDL Squid cache-miss signature). Added `_TREF_HIND_BUST`/`_TREF_FCST_BUST` cache-busting URL constants to `nmme_models.py`; all 7 tref URLs updated to include `/N/pop/dods` pattern. tref store rebuilt from scratch with these fixes. | 2026-05-27 |
 | 2026-07-06 | Diagnosed a distinct Squid stale-cache symptom on NCEP-CFSv2's sst forecast URL (short `S` axis hiding the newest start, not zero-fill). Added `_SST_HIND_BUST`/`_SST_FCST_BUST` to `nmme_models.py` and applied `/N/pop/` to NCEP-CFSv2's sst URLs only; ran `update_archive.py --var sst --models NCEP-CFSv2` to pick up the previously-hidden start. | 2026-07-06 |
+| 2026-12-25 | No change to this script; `iridl_io.fetch_data_block`'s timeout now takes effect and scales with block size. | 2026-12-25 |
 
 ---
 

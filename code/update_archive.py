@@ -3,13 +3,15 @@
 update_archive.py — monthly update of an NMME zarr archive.
 
 For each model:
-  1. Query IRIDL DDS to get the current S count for hindcast + forecast.
-  2. Determine which S values are missing from the local store.
-  3. Append missing starts to the zarr group (append_dim="S").
-  4. Re-fetch and overwrite the last 2 starts already in the store
-     to absorb late-arriving members or IRIDL corrections.
-  5. QA the touched starts for corrupt members (robust-z member-consistency
-     check on the Niño-3.4 box; WARNING only, never masks).
+  1. Check the local group for an interrupted append and trim any leftovers.
+  2. Query IRIDL for the current S axes and find starts missing locally.
+  3. Append missing starts to the zarr group, writing S last.
+  4. Re-fetch the last 2 starts already in the store to absorb late-arriving
+     members or IRIDL corrections. A fetch that would lose member-leads the
+     store already holds (stale IRIDL cache) is not written.
+  5. QA the touched starts for empty or constant fields and corrupt members
+     (robust-z member-consistency check on the Niño-3.4 box; WARNING only,
+     never masks).
   6. Stamp last_updated and re-consolidate store metadata so
      fingerprint-based downstream caches see the change.
 
@@ -32,14 +34,14 @@ from pathlib import Path
 import numpy as np
 import xarray as xr
 import zarr
-import netCDF4
 
 sys.path.insert(0, str(Path(__file__).parent))
 from nmme_models import MODELS, MODEL_BY_GROUP, resolve_model, VARIABLES
-from iridl_io import fetch_data_block, bust_url
+from iridl_io import fetch_data_block, bust_url, open_dods
 
 log = logging.getLogger(__name__)
 
+REMOTE_S_TIMEOUT = 60   # s, per attempt, for the small S-axis requests
 RECHECK_TAIL = 2   # number of latest starts to re-fetch even if present
 
 # Member-consistency QA (see qa_member_consistency): a member is flagged when
@@ -56,8 +58,7 @@ QA_SCALE_FLOOR = 0.15  # °C/K; floor on the member-spread scale so near-identic
 
 def get_remote_s(url: str) -> np.ndarray:
     """Return remote S coordinate as float32 array."""
-    netCDF4.default_timeout = 60
-    ds = xr.open_dataset(url, engine="netcdf4", decode_times=False)
+    ds = open_dods(url, timeout=REMOTE_S_TIMEOUT)
     s = ds["S"].values.copy().astype(np.float32)
     ds.close()
     return s
@@ -65,14 +66,111 @@ def get_remote_s(url: str) -> np.ndarray:
 
 def get_local_s(store_path: Path, group_name: str) -> np.ndarray:
     """Return the S coordinate stored in the local zarr group."""
-    root = zarr.open_group(str(store_path), mode="r")
-    return root[group_name]["S"][:].astype(np.float32)
+    return _open_group(store_path, group_name, "r")["S"][:].astype(np.float32)
+
+
+def _open_group(store_path: Path, group_name: str, mode: str) -> zarr.Group:
+    """Open one model group, bypassing consolidated metadata.
+
+    Consolidated metadata is only rewritten at the end of a write, so after an
+    interrupted run it still shows the old array shapes. The group is opened by
+    path because it carries its own consolidated copy, which indexing into the
+    root group would pick up.
+    """
+    return zarr.open_group(str(store_path), path=group_name, mode=mode,
+                           use_consolidated=False)
+
+
+def _consolidate(store_path: Path, group_name: str) -> None:
+    """Refresh both consolidated copies: the group's own, then the root's."""
+    zarr.consolidate_metadata(str(store_path), path=group_name)
+    zarr.consolidate_metadata(str(store_path))
+
+
+def stamp_and_consolidate(store_path: Path, group_name: str) -> None:
+    """Record that a group's data changed, and make the stamp visible.
+
+    Downstream caches (e.g. nmme_enso's load_nino34_ssta) are keyed on
+    last_updated, read through consolidated metadata. Every in-place write
+    must end here, or they silently keep serving the old data.
+    """
+    grp = _open_group(store_path, group_name, "r+")
+    grp.attrs["last_updated"] = datetime.now(timezone.utc).isoformat()
+    _consolidate(store_path, group_name)
+
+
+def _s_index(s_axis: np.ndarray, sv: float) -> int:
+    """Position of sv on an S axis by exact match; raises if absent."""
+    hits = np.flatnonzero(s_axis == sv)
+    if hits.size != 1:
+        raise ValueError(f"S={sv} found {hits.size} times on the S axis")
+    return int(hits[0])
+
+
+def check_s_integrity(store_path: Path, m: dict) -> None:
+    """Trim leftovers of an interrupted append; refuse any other damage.
+
+    append_new_starts writes S last, so arrays longer than S hold only starts
+    whose append never finished. They are trimmed and fetched again.
+    """
+    grp = _open_group(store_path, m["group"], "r+")
+    n_s = grp["S"].shape[0]
+    names = (m["var_name"], "T", "_filled")
+    short = {k: grp[k].shape[0] for k in names if grp[k].shape[0] < n_s}
+    if short:
+        raise RuntimeError(f"[{m['group']}] arrays shorter than S ({n_s}): {short}. "
+                           "Starts without data; repair the group by hand.")
+    s = grp["S"][:]
+    if not (np.diff(s) > 0).all():
+        raise RuntimeError(f"[{m['group']}] S is not strictly increasing; "
+                           "repair the group by hand.")
+    extra = [k for k in names if grp[k].shape[0] > n_s]
+    for k in extra:
+        log.warning("[%s] Interrupted append: trimming %s from %d to %d starts.",
+                    m["group"], k, grp[k].shape[0], n_s)
+        grp[k].resize((n_s, *grp[k].shape[1:]))
+    if extra:
+        _consolidate(store_path, m["group"])
+
+
+def _valid_fields(slab: np.ndarray) -> np.ndarray:
+    """(M, L) mask of fields with real data, for a slab shaped (M, L, Y, X).
+
+    An all-NaN field is absent; a spatially constant one is a fill value (0,
+    or −273.15 after unit conversion), as served by a bad IRIDL cache entry.
+    """
+    da = xr.DataArray(slab, dims=["M", "L", "Y", "X"])
+    return (da.max(["Y", "X"]) > da.min(["Y", "X"])).values
+
+
+def fetch_start(m: dict, sv: float, s_hind: np.ndarray, s_fcst: np.ndarray,
+                s_all_remote: np.ndarray, M_max: int) -> np.ndarray | None:
+    """Fetch one start as a NaN-padded (M, L, Y, X) slab in store units.
+
+    Returns None if the start is on none of the model's remote S axes.
+    """
+    if m["combined"]:
+        streams = [(m["f_url"], s_all_remote, m["M_fcst"])]
+    else:
+        streams = [(m["h_url"], s_hind, m["M_hind"]),
+                   (m["f_url"], s_fcst, m["M_fcst"])]
+    streams = [st for st in streams if np.isin(sv, st[1])]
+    if not streams:
+        return None
+
+    slab = np.full((M_max, m["L_max"], 181, 360), np.nan, dtype=np.float32)
+    for url, s_axis, n_mem in streams:
+        pos = _s_index(s_axis, sv)
+        data = fetch_data_block(url, m["var_src"], pos, pos + 1, n_mem)[0]
+        slab[:n_mem] = data[0]
+    if m["k_offset"]:
+        slab -= 273.15
+    return slab
 
 
 def _patch_calendar(store_path: Path, group_name: str) -> None:
     """Fix calendar='360' → '360_day' in S and T metadata (cftime rejects '360')."""
-    root = zarr.open_group(str(store_path), mode="r+")
-    grp = root[group_name]
+    grp = _open_group(store_path, group_name, "r+")
     for arr_name in ("S", "T"):
         if arr_name not in grp:
             continue
@@ -82,120 +180,75 @@ def _patch_calendar(store_path: Path, group_name: str) -> None:
             grp[arr_name].attrs.update(attrs)
 
 
-def append_new_starts(store_path: Path, m: dict,
-                      new_s: np.ndarray, M_max: int,
-                      L_max: int, s_all_remote: np.ndarray,
+def append_new_starts(store_path: Path, m: dict, new_s: np.ndarray,
                       s_hind: np.ndarray, s_fcst: np.ndarray,
-                      Y_vals: np.ndarray, X_vals: np.ndarray,
-                      L_vals: np.ndarray, S_attrs: dict) -> None:
-    """Fetch new S values and append them to the zarr group."""
-    n_new = len(new_s)
-    Y, X = len(Y_vals), len(X_vals)
-    slab = np.full((n_new, M_max, L_max, Y, X), np.nan, dtype=np.float32)
-    T_new = new_s[:, None] + L_vals[None, :]
+                      s_all_remote: np.ndarray, M_max: int) -> None:
+    """Fetch new S values and append them to the zarr group.
 
-    for i, sv in enumerate(new_s):
-        in_hind = np.isin([sv], s_hind)[0]
-        in_fcst = np.isin([sv], s_fcst)[0]
+    Writes the zarr arrays directly, S last: a start becomes visible only once
+    its data is in place. (xarray's to_zarr(append_dim=) writes S first, so an
+    interrupted append would leave starts that look present but are empty.)
+    """
+    slab = np.stack([fetch_start(m, sv, s_hind, s_fcst, s_all_remote, M_max)
+                     for sv in new_s])
 
-        def fetch_one(url, stream_s, M_stream, target_row):
-            pos = int(np.searchsorted(stream_s, sv))
-            data, _, _, _, _, _ = fetch_data_block(url, m["var_src"], pos, pos + 1, M_stream)
-            slab[target_row, :M_stream, :, :, :] = data[0]
-
-        if m["combined"]:
-            pos = int(np.searchsorted(s_all_remote, sv))
-            data, _, _, _, _, _ = fetch_data_block(
-                m["f_url"], m["var_src"], pos, pos + 1, m["M_fcst"])
-            slab[i, :m["M_fcst"], :, :, :] = data[0]
-        else:
-            if in_hind:
-                fetch_one(m["h_url"], s_hind, m["M_hind"], i)
-            if in_fcst:
-                fetch_one(m["f_url"], s_fcst, m["M_fcst"], i)
-
-    if m["k_offset"]:
-        slab -= 273.15
-
-    S_attrs_fixed = dict(S_attrs)
-    if S_attrs_fixed.get("calendar") == "360":
-        S_attrs_fixed["calendar"] = "360_day"
-
-    ds_new = xr.Dataset(
-        {
-            m["var_name"]: xr.DataArray(slab, dims=["S", "M", "L", "Y", "X"],
-                                        attrs=m["var_attrs"]),
-            "_filled": xr.DataArray(np.ones(n_new, dtype=np.uint8), dims=["S"]),
-            "T": xr.DataArray(T_new.astype(np.float32), dims=["S", "L"],
-                              attrs=dict(units=S_attrs_fixed.get("units",
-                                                                  "months since 1960-01-01"),
-                                         calendar="360_day")),
-        },
-        coords={
-            "S": xr.DataArray(new_s, dims=["S"], attrs=S_attrs_fixed),
-            "L": xr.DataArray(L_vals, dims=["L"]),
-            "M": xr.DataArray(np.arange(1, M_max + 1, dtype=np.int32), dims=["M"]),
-            "Y": xr.DataArray(Y_vals, dims=["Y"]),
-            "X": xr.DataArray(X_vals, dims=["X"]),
-        },
-    )
-
-    # xarray reads existing S metadata during append validation; cftime rejects
-    # calendar='360' (requires '360_day').  Patch the store in-place if needed.
+    # Older stores carry calendar='360', which cftime rejects.
     _patch_calendar(store_path, m["group"])
 
-    log.info("[%s] Appending %d new S values ...", m["group"], n_new)
-    # No encoding on append: all variables already exist in the store and
-    # xarray raises ValueError if encoding is provided for existing variables.
-    ds_new.to_zarr(str(store_path), group=m["group"],
-                   mode="a", append_dim="S")
-
-
-def recheck_tail(store_path: Path, m: dict,
-                 local_s: np.ndarray, s_hind: np.ndarray,
-                 s_fcst: np.ndarray, s_all_remote: np.ndarray, M_max: int,
-                 n: int = RECHECK_TAIL) -> None:
-    """Re-fetch and overwrite the last n starts in the local store."""
-    refetch_starts(store_path, m, local_s[-n:], local_s, s_hind, s_fcst,
-                   s_all_remote, M_max)
+    log.info("[%s] Appending %d new S values ...", m["group"], len(new_s))
+    grp = _open_group(store_path, m["group"], "r+")
+    n_old = grp["S"].shape[0]
+    n_tot = n_old + len(new_s)
+    T_new = new_s[:, None] + grp["L"][:][None, :]
+    for name, values in ((m["var_name"], slab),
+                         ("T", T_new),
+                         ("_filled", np.ones(len(new_s), dtype=np.uint8)),
+                         ("S", new_s)):                      # S must stay last
+        arr = grp[name]
+        arr.resize((n_tot, *arr.shape[1:]))
+        arr[n_old:n_tot] = values.astype(arr.dtype)
+    stamp_and_consolidate(store_path, m["group"])
 
 
 def refetch_starts(store_path: Path, m: dict, s_values: np.ndarray,
                    local_s: np.ndarray, s_hind: np.ndarray,
                    s_fcst: np.ndarray, s_all_remote: np.ndarray,
-                   M_max: int) -> None:
-    """Re-fetch and overwrite the given starts (S values) in the local store."""
-    group = zarr.open_group(str(store_path), mode="r+")[m["group"]]
+                   M_max: int, accept_loss: bool = False) -> None:
+    """Re-fetch the given starts (S values) and overwrite them in the store.
 
-    for sv in s_values:
-        local_pos = int(np.searchsorted(local_s, sv))
-        slab = np.full((1, M_max, m["L_max"], 181, 360), np.nan, dtype=np.float32)
-        in_hind = np.isin([sv], s_hind)[0]
-        in_fcst = np.isin([sv], s_fcst)[0]
-
-        if m["combined"]:
-            pos = int(np.searchsorted(s_all_remote, sv))
-            data, _, _, _, _, _ = fetch_data_block(
-                m["f_url"], m["var_src"], pos, pos + 1, m["M_fcst"])
-            slab[0, :m["M_fcst"], :, :, :] = data[0]
-        else:
-            if in_hind:
-                pos = int(np.searchsorted(s_hind, sv))
-                data, _, _, _, _, _ = fetch_data_block(
-                    m["h_url"], m["var_src"], pos, pos + 1, m["M_hind"])
-                slab[0, :m["M_hind"], :, :, :] = data[0]
-            if in_fcst:
-                pos = int(np.searchsorted(s_fcst, sv))
-                data, _, _, _, _, _ = fetch_data_block(
-                    m["f_url"], m["var_src"], pos, pos + 1, m["M_fcst"])
-                slab[0, :m["M_fcst"], :, :, :] = data[0]
-
-        if m["k_offset"]:
-            slab -= 273.15
-
-        group[m["var_name"]][local_pos:local_pos + 1, :, :, :, :] = slab
-        log.info("[%s] Re-fetched S index %d (value %.1f).",
-                 m["group"], local_pos, sv)
+    The local copy is kept, with a warning, when the start is missing from the
+    remote S axis or when the fetch lacks member-leads the store already
+    holds: both are symptoms of a stale IRIDL cache entry. accept_loss=True
+    overrides the second check, for data IRIDL has deliberately withdrawn.
+    """
+    arr = _open_group(store_path, m["group"], "r+")[m["var_name"]]
+    wrote = False
+    try:
+        for sv in s_values:
+            local_pos = _s_index(local_s, sv)
+            slab = fetch_start(m, sv, s_hind, s_fcst, s_all_remote, M_max)
+            if slab is None:
+                log.warning("[%s] %s is not on the remote S axis (stale IRIDL "
+                            "cache?); keeping the local copy. Try --bust-cache.",
+                            m["group"], _s_label(sv))
+                continue
+            lost = _valid_fields(arr[local_pos]) & ~_valid_fields(slab)
+            if lost.any() and not accept_loss:
+                log.warning("[%s] %s: fetch lacks %d member-lead field(s) the store "
+                            "already has (members %s); keeping the local copy. Try "
+                            "--bust-cache; if IRIDL really withdrew them, use "
+                            "--accept-loss.", m["group"], _s_label(sv),
+                            int(lost.sum()),
+                            (np.flatnonzero(lost.any(axis=1)) + 1).tolist())
+                continue
+            wrote = True
+            arr[local_pos:local_pos + 1] = slab[None]
+            log.info("[%s] Re-fetched S index %d (value %.1f).",
+                     m["group"], local_pos, sv)
+    finally:
+        # Also on failure partway: starts already overwritten have changed.
+        if wrote:
+            stamp_and_consolidate(store_path, m["group"])
 
 
 def _s_label(sv: float) -> str:
@@ -231,15 +284,34 @@ def qa_member_consistency(store_path: Path, m: dict,
     report upstream to the data provider; once IRIDL serves corrected data,
     repair with --recheck-n covering the affected start.
 
-    Returns the number of flagged (start, member) pairs.
+    Before that test, fields that are empty or spatially constant (fill) over
+    the box are reported: a uniformly bad start agrees with its own median, so
+    the robust z cannot see it.
+
+    Returns the number of flagged (start, member) pairs plus the number of
+    starts that are empty or hold constant fields.
     """
+    if len(s_checked) == 0:
+        return 0
     ds = xr.open_zarr(str(store_path), group=m["group"], decode_times=False)
-    local_s = ds["S"].values.astype(np.float32)
-    pos = np.searchsorted(local_s, np.sort(s_checked))
-    x = ds[m["var_name"]].isel(S=pos).sortby("Y")
-    w = np.cos(np.deg2rad(x.Y))
-    box = (x.sel(X=slice(190, 240), Y=slice(-5, 5))
-           .weighted(w).mean(["X", "Y"]).compute())   # (S, M, L)
+    x = (ds[m["var_name"]].sel(S=np.sort(s_checked)).sortby("Y")
+         .sel(X=slice(190, 240), Y=slice(-5, 5)).load())
+    box = x.weighted(np.cos(np.deg2rad(x.Y))).mean(["X", "Y"])   # (S, M, L)
+
+    n_bad = 0
+    empty = x.isnull().all(["M", "L", "Y", "X"])
+    n_const = (x.max(["X", "Y"]) == x.min(["X", "Y"])).sum(["M", "L"])
+    for sv in x.S.values:
+        if bool(empty.sel(S=sv)):
+            n_bad += 1
+            log.warning("[%s] QA: start %s has no data (all NaN).",
+                        m["group"], _s_label(float(sv)))
+        elif int(n_const.sel(S=sv)):
+            n_bad += 1
+            log.warning("[%s] QA: start %s has %d constant member-lead field(s) — "
+                        "likely fill from a stale IRIDL cache; re-fetch with "
+                        "--bust-cache.", m["group"], _s_label(float(sv)),
+                        int(n_const.sel(S=sv)))
 
     med = box.median("M")
     mad = np.abs(box - med).median("M")
@@ -265,10 +337,10 @@ def qa_member_consistency(store_path: Path, m: dict,
     if n_flags:
         log.warning("[%s] QA: %d member-consistency flag(s) on %d checked start(s).",
                     m["group"], n_flags, len(s_checked))
-    else:
+    elif not n_bad:
         log.info("[%s] QA: member consistency OK on %d checked start(s).",
                  m["group"], len(s_checked))
-    return n_flags
+    return n_flags + n_bad
 
 
 # ---------------------------------------------------------------------------
@@ -276,7 +348,7 @@ def qa_member_consistency(store_path: Path, m: dict,
 # ---------------------------------------------------------------------------
 
 def update_model(store_path: Path, m: dict, recheck_n: int = RECHECK_TAIL,
-                 bust_cache: bool = False) -> None:
+                 bust_cache: bool = False, accept_loss: bool = False) -> None:
     log.info("=== %s ===", m["group"])
 
     if bust_cache:
@@ -286,6 +358,8 @@ def update_model(store_path: Path, m: dict, recheck_n: int = RECHECK_TAIL,
             if m.get(key):
                 m[key] = bust_url(m[key], token)
         log.info("[%s] Cache-busting this run with token %s", m["group"], token)
+
+    check_s_integrity(store_path, m)
 
     # --- remote S ---
     if m["combined"]:
@@ -304,47 +378,50 @@ def update_model(store_path: Path, m: dict, recheck_n: int = RECHECK_TAIL,
     log.info("[%s] Remote S: %d  Local S: %d  New S: %d",
              m["group"], len(s_all_remote), len(local_s), len(new_s))
 
+    gone = np.setdiff1d(local_s, s_all_remote)
+    if gone.size:
+        log.warning("[%s] Remote S lacks %d local start(s): %s — likely a stale "
+                    "IRIDL cache; rerun with --bust-cache.",
+                    m["group"], gone.size, [_s_label(sv) for sv in gone])
+
+    # S is append-only: a start published after a later one cannot be inserted.
+    late = new_s[new_s < local_s[-1]]
+    if late.size:
+        log.error("[%s] Start(s) %s appeared upstream after %s was archived and "
+                  "cannot be appended in order; skipped. Rebuild the group to "
+                  "include them.", m["group"], [_s_label(sv) for sv in late],
+                  _s_label(local_s[-1]))
+        new_s = new_s[new_s > local_s[-1]]
+
     M_max = max(m["M_hind"], m["M_fcst"])
 
     if len(new_s) > 0:
-        ref_url = m["f_url"] if m["combined"] else m["h_url"]
-        netCDF4.default_timeout = 60
-        ds_ref = xr.open_dataset(ref_url, engine="netcdf4", decode_times=False)
-        Y_vals = ds_ref["Y"].values.astype(np.float32)
-        X_vals = ds_ref["X"].values.astype(np.float32)
-        L_vals = ds_ref["L"].values.astype(np.float32)
-        S_attrs = dict(ds_ref["S"].attrs)
-        ds_ref.close()
-        append_new_starts(store_path, m, new_s, M_max, m["L_max"],
-                          s_all_remote, s_hind, s_fcst,
-                          Y_vals, X_vals, L_vals, S_attrs)
+        append_new_starts(store_path, m, new_s, s_hind, s_fcst,
+                          s_all_remote, M_max)
         # Re-read local_s to include the newly appended
         local_s = get_local_s(store_path, m["group"])
 
-    recheck_tail(store_path, m, local_s, s_hind, s_fcst, s_all_remote, M_max,
-                 n=recheck_n)
+    tail = local_s[max(len(local_s) - recheck_n, 0):]   # empty for recheck_n=0
+    refetch_starts(store_path, m, tail, local_s, s_hind, s_fcst, s_all_remote,
+                   M_max, accept_loss=accept_loss)
 
     # QA every start touched this run (new appends + rechecked tail)
-    s_checked = np.union1d(new_s, local_s[-recheck_n:])
-    qa_member_consistency(store_path, m, s_checked)
+    qa_member_consistency(store_path, m, np.union1d(new_s, tail))
 
-    # Update timestamp
-    root = zarr.open_group(str(store_path), mode="r+")
-    root[m["group"]].attrs["last_updated"] = datetime.now(timezone.utc).isoformat()
-
-    # Re-consolidate so readers using consolidated metadata (root zarr.json)
-    # see this run's writes. xarray's to_zarr re-consolidates on append, but a
-    # recheck-only run (raw zarr writes + the attrs stamp above) does not —
-    # without this, downstream fingerprint-based caches (e.g. nmme_enso's
-    # load_nino34_ssta) read a stale last_updated and silently keep serving
-    # pre-recheck data.
-    zarr.consolidate_metadata(str(store_path))
+    stamp_and_consolidate(store_path, m["group"])
     log.info("[%s] Update complete.", m["group"])
 
 
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
+
+def _nonneg_int(text: str) -> int:
+    n = int(text)
+    if n < 0:
+        raise argparse.ArgumentTypeError("must be 0 or greater")
+    return n
+
 
 def main():
     parser = argparse.ArgumentParser(description="Monthly update of NMME zarr archive")
@@ -354,12 +431,16 @@ def main():
     parser.add_argument("--models", nargs="*", default=None)
     parser.add_argument("--store", default=None,
                         help="Path to zarr store; only valid when a single --var is given")
-    parser.add_argument("--recheck-n", type=int, default=RECHECK_TAIL,
+    parser.add_argument("--recheck-n", type=_nonneg_int, default=RECHECK_TAIL,
                         help="Number of tail starts to re-fetch (default: %(default)s)")
     parser.add_argument("--bust-cache", action="store_true",
                         help="Append a fresh per-run cache-busting token to IRIDL URLs, "
                              "bypassing stale Squid cache entries (use if Remote S looks "
                              "stuck below the count shown on the IRIDL data page)")
+    parser.add_argument("--accept-loss", action="store_true",
+                        help="Let a re-fetch overwrite a start even if it has fewer "
+                             "member-leads than the store (only for data IRIDL has "
+                             "deliberately withdrawn)")
     parser.add_argument("--log-level", default="INFO")
     args = parser.parse_args()
 
@@ -379,6 +460,7 @@ def main():
             log.error("Unknown model group: %s", group_name)
             sys.exit(1)
 
+    failed = []
     for var in args.var:
         store_path = Path(args.store) if args.store else VARIABLES[var]["default_store"]
         if not store_path.exists():
@@ -386,8 +468,18 @@ def main():
             sys.exit(1)
         log.info("===== Updating %s store =====", var)
         for group_name in selected:
-            update_model(store_path, resolve_model(group_name, var),
-                         recheck_n=args.recheck_n, bust_cache=args.bust_cache)
+            try:
+                update_model(store_path, resolve_model(group_name, var),
+                             recheck_n=args.recheck_n, bust_cache=args.bust_cache,
+                             accept_loss=args.accept_loss)
+            except Exception:
+                log.exception("[%s] %s update failed; continuing with the next model.",
+                              group_name, var)
+                failed.append(f"{group_name} ({var})")
+
+    if failed:
+        log.error("%d update(s) failed: %s", len(failed), ", ".join(failed))
+        sys.exit(1)
 
 
 if __name__ == "__main__":

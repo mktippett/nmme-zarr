@@ -25,7 +25,8 @@ separately attributable.
 
 ## 4. Algorithm
 
-1. **Check.** For each start, `present(S,M,L) = notnull` at the probe point.
+1. **Check.** For each start, `present(S,M,L) = notnull & ≠ 0` at the probe point
+   (exactly 0 is fill served by a stale IRIDL cache entry).
    Expected members `n_exp = 28` if the start month is November, else 24;
    member `M` is expected iff `M ≤ n_exp`. A member is *complete* iff it has
    data at every lead in 0.5–8.5 (9.5 optional). A start is incomplete if any
@@ -35,17 +36,20 @@ separately attributable.
    cache-bust token (`bust_url`, same mechanism as `update_archive.py
    --bust-cache`) via `update_archive.refetch_starts`, then re-check. Starts
    now complete are logged "fixed by cache-busted re-fetch (stage A)".
+   `refetch_starts` keeps the local copy if the fetch would lose fields.
 3. **Stage B** (`--repair --refresh`, only for starts still incomplete): build
    `…/.{stream}/.PENTAD_SAMPLES/.MONTHLY/.{var}/S/(0000 1 Mon YYYY)/VALUE/<REFRESH_CMD>`
-   (stream = FORECAST if the start is in the remote forecast S axis, else
-   HINDCAST) and request it without following redirects. HTTP 200 → accepted;
+   (stream = FORECAST if the start is in the remote forecast S axis, HINDCAST
+   if only in the hindcast axis, both read through cache-busted URLs; a start
+   in neither is skipped with a warning) and request it without following redirects. HTTP 200 → accepted;
    redirect to `/auth/login` → URL appended to the browser list. Accepted
    starts are re-fetched with a new token and re-checked; those now complete
    are logged "fixed after server-side refresh (stage B)". When IRIDL
    redirects (the current behavior), the browser URLs are printed at the end;
    opening them and re-running `--repair` completes stage B by hand.
-4. Run `update_archive.qa_member_consistency` on all touched starts, then
-   `zarr.consolidate_metadata`.
+4. Run `update_archive.qa_member_consistency` on all touched starts.
+   `refetch_starts` itself stamps `last_updated` and re-consolidates metadata
+   after any overwrite, so downstream caches see the repair.
 
 Attribution logic: a start that survives stage A and is fixed only after the
 refresh cannot be explained by web-cache staleness. This is not proof of
@@ -139,6 +143,7 @@ against CCSR.
 |---|---|---|
 | 2026-10-13 | Initial implementation. Motivated by 39 tref starts (2022-08, 2023-01→2024-12, 2025-08→2026-09) and sst 2026-10 holding 16–20 of 24 members from stale IRIDL caches, fixed by cache-busted re-fetch; sst 2026-08 needed a browser refresh. | 2026-10-13 |
 | 2026-12-08 | None (documentation only). Added §5 "Lagged-ensemble calendar": pentad init dates for each start, from the appendix of Saha et al. (2011); M-index order and real-time run length recorded as not established. | 2026-12-08 |
+| 2026-12-25 | Fixes from a code review: zeros count as missing; repairs now stamp `last_updated` (previously nmme_enso's cache could keep serving pre-repair values); stage B picks the stream from cache-busted S axes; re-fetch no longer overwrites with fewer fields. | 2026-12-25 |
 
 ## Verification snippet
 

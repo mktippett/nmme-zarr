@@ -44,7 +44,6 @@ from pathlib import Path
 
 import numpy as np
 import xarray as xr
-import zarr
 
 sys.path.insert(0, str(Path(__file__).parent))
 from nmme_models import NMME_BASE, VARIABLES, resolve_model
@@ -78,7 +77,8 @@ def check_store(store_path: Path, var: str, since: float | None = None,
     """Return {S value: description} for starts whose members are incomplete.
 
     Presence is tested at one probe grid point: IRIDL gaps are whole fields
-    (a member or a member-lead), never partial maps.
+    (a member or a member-lead), never partial maps. Exactly 0 counts as
+    missing: stale IRIDL cache entries can serve all-zero fields.
     """
     ds = xr.open_zarr(str(store_path), group=GROUP, decode_times=False)
     da = ds[var].sel(X=PROBE_X, Y=PROBE_Y)
@@ -86,7 +86,7 @@ def check_store(store_path: Path, var: str, since: float | None = None,
         da = da.sel(S=s_values)
     elif since is not None:
         da = da.sel(S=slice(since, None))
-    present = da.notnull().load()                                   # (S, M, L)
+    present = (da.notnull() & (da != 0)).load()                     # (S, M, L)
 
     month = (present.S.astype(int) % 12) + 1
     n_exp = xr.where(month == 11, N_MEMBERS_NOV, N_MEMBERS)
@@ -168,16 +168,21 @@ def server_refresh(url: str) -> str:
     return "ok" if status == 200 else "failed"
 
 
-def busted_refetch(store_path: Path, var: str, s_values: list[float]) -> None:
-    """Re-fetch the given starts through a fresh cache-busting token."""
+def busted_model(var: str) -> tuple[dict, np.ndarray, np.ndarray]:
+    """Model config with cache-busted URLs, and its remote S axes (hind, fcst)."""
     m = dict(resolve_model(GROUP, var))
     token = str(int(time.time()))
     for key in ("h_url", "f_url"):
         m[key] = bust_url(m[key], token)
-    s_hind, s_fcst = get_remote_s(m["h_url"]), get_remote_s(m["f_url"])
+    log.info("[%s] Cache-bust token %s", var, token)
+    return m, get_remote_s(m["h_url"]), get_remote_s(m["f_url"])
+
+
+def busted_refetch(store_path: Path, var: str, s_values: list[float]) -> None:
+    """Re-fetch the given starts through a fresh cache-busting token."""
+    m, s_hind, s_fcst = busted_model(var)
     local_s = get_local_s(store_path, GROUP)
-    log.info("[%s] Re-fetching %d start(s) with cache-bust token %s",
-             var, len(s_values), token)
+    log.info("[%s] Re-fetching %d start(s)", var, len(s_values))
     refetch_starts(store_path, m, np.array(s_values, dtype=np.float32), local_s,
                    s_hind, s_fcst, np.union1d(s_hind, s_fcst),
                    max(m["M_hind"], m["M_fcst"]))
@@ -206,10 +211,15 @@ def repair(store_path: Path, var: str, short: dict[float, str],
             log.warning("[%s] No code/iridl_private.py — skipping server-side "
                         "refresh. Ask IRIDL to refresh the starts above.", var)
         else:
-            s_fcst = get_remote_s(resolve_model(GROUP, var)["f_url"])
+            _, s_hind, s_fcst = busted_model(var)
             accepted = []
             for sv in remaining:
-                url = refresh_url(var, sv, forecast=bool(np.isin(sv, s_fcst)))
+                in_fcst = bool(np.isin(sv, s_fcst))
+                if not in_fcst and not np.isin(sv, s_hind):
+                    log.warning("[%s] %s is on neither remote S axis; cannot "
+                                "refresh it.", var, _s_label(sv))
+                    continue
+                url = refresh_url(var, sv, forecast=in_fcst)
                 log.info("[%s] Server-side refresh of %s", var, _s_label(sv))
                 outcome = server_refresh(url)
                 if outcome == "ok":
@@ -230,7 +240,6 @@ def repair(store_path: Path, var: str, short: dict[float, str],
 
     m = resolve_model(GROUP, var)
     qa_member_consistency(store_path, m, np.array(sorted(touched), dtype=np.float32))
-    zarr.consolidate_metadata(str(store_path))
     return remaining
 
 

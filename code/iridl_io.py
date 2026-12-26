@@ -19,13 +19,21 @@ import xarray as xr
 log = logging.getLogger(__name__)
 
 # Default network settings
-DEFAULT_TIMEOUT = 600   # seconds per request
+DEFAULT_TIMEOUT = 600   # seconds per request; per start in fetch_data_block
 DEFAULT_RETRIES = 5
 DEFAULT_BACKOFF = 2.0   # seconds; doubles each retry
 
 # IRIDL seems to choke on requests larger than ~500 MB;
 # requesting 12 starts × 28 members × 10 leads × 181 × 360 × 4 B ≈ 52 MB is safe.
 # build_archive drives block size; this module doesn't enforce it.
+
+
+def _set_timeout(seconds: int) -> None:
+    """Set the netCDF C library's total time limit per HTTP request.
+
+    Read when a URL is opened, so call it just before xr.open_dataset.
+    """
+    netCDF4.rc_set("HTTP.TIMEOUT", str(int(seconds)))
 
 
 def bust_url(url: str, token: str) -> str:
@@ -79,7 +87,7 @@ def open_dods(url: str, retries: int = DEFAULT_RETRIES,
 
     Retries on any exception with exponential backoff.
     """
-    netCDF4.default_timeout = timeout
+    _set_timeout(timeout)
     wait = backoff
     last_exc = None
     for attempt in range(retries):
@@ -142,7 +150,8 @@ def fetch_data_block(
     S_vals, M_vals, L_vals, Y_vals, X_vals : 1-D coordinate arrays (raw,
            not decoded) for the returned block.
     """
-    netCDF4.default_timeout = timeout
+    # One CFSv2 start can take about a minute, so allow for the block size.
+    _set_timeout(timeout * max(s_stop - s_start, 1))
     wait = backoff
     last_exc = None
 
